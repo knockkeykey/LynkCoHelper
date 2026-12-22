@@ -1,57 +1,73 @@
-# 每日自动执行领克App签到 + 分享，并通过 Bark 推送结果。
-# 敏感字段（账号 token/deviceId、应用签名密钥、Bark key）均通过仓库 Secrets
-# 提供，代码中不含任何默认值，未配置会直接报错退出，获取方式见 readme.md。
-# 说明：
-#   - 登录环节存在滑块验证码，无法在 CI 中完全自动化，本工作流依赖
-#     refreshToken 自动续期获取 token（约30天有效，需定期人工更新）。
-#   - LYNKCO_APP_SECRETS 是领克官方 App 的应用级共用签名密钥集合
-#     （非个人账号凭证），一个 JSON 字符串 Secret 整合以下 4 个独立字段，
-#     必须配置，否则脚本无法计算请求签名。
-
 name: LynkCoHelperRunner
 
 on:
   schedule:
-    # 每天 UTC 0:00（北京时间 8:00）执行，GitHub 调度有延迟（可能延后数分钟到
-    # 数小时）。需要精确触发可用 iOS 快捷指令等定时调用 GitHub API 主动触发
-    # （注意：API 路径中的 workflow 文件名需与本文件名保持一致）。
-    - cron: "0 0 * * *"
+    - cron: "0 0 * * *"  # 北京时间 08:00
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lynkco-daily
+  cancel-in-progress: false
 
 jobs:
   daily-tasks:
-
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
     steps:
-    - name: CheckOut
-      uses: actions/checkout@v4
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.11"
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        if [ -f ./LynkCoHelper/requirements.txt ]; then pip install -r ./LynkCoHelper/requirements.txt; fi
-    - name: Run sign-in and notify
-      env:
-        # refreshToken 自动续期获取 token，详见 lynkco_login.load_token()
-        LYNKCO_REFRESH_TOKEN: ${{ secrets.LYNKCO_REFRESH_TOKEN }}
-        LYNKCO_DEVICE_ID: ${{ secrets.LYNKCO_DEVICE_ID }}
-        # Bark 推送 key，详见 lynkco_notify.py
-        LYNKCO_BARK_KEY: ${{ secrets.LYNKCO_BARK_KEY }}
-        LYNKCO_FEISHU_WEBHOOK: ${{ secrets.LYNKCO_FEISHU_WEBHOOK }}
-        LYNKCO_DINGTALK_WEBHOOK: ${{ secrets.LYNKCO_DINGTALK_WEBHOOK }}
-        LYNKCO_WECOM_WEBHOOK: ${{ secrets.LYNKCO_WECOM_WEBHOOK }}
-        # App 共用签名密钥集合（JSON 字符串，详见 lynkco_common.py），必须配置，
-        # 否则脚本会在计算签名时报错退出。字段名与 env.json 的 secrets 段一致：
-        # {"nativeAppKey":"","nativeAppSecret":"","nativeAppCode":"",
-        #  "loginAppCode":""}
-        LYNKCO_APP_SECRETS: ${{ secrets.LYNKCO_APP_SECRETS }}
-        # Bark 推送图标 URL（可选项，不配则 Bark 使用默认图标）
-        LYNKCO_BARK_ICON: ${{ secrets.LYNKCO_BARK_ICON }}
-        LYNKCO_TIMEOUT: ${{ vars.LYNKCO_TIMEOUT || '30' }}
-        LYNKCO_RETRIES: ${{ vars.LYNKCO_RETRIES || '2' }}
-      run: |
-        python ./LynkCoHelper/lynkco_daily_tasks.py
+      - name: 检查必需的仓库密钥
+        id: config
+        env:
+          READY: ${{ secrets.LYNKCO_REFRESH_TOKEN != '' && secrets.LYNKCO_DEVICE_ID != '' && secrets.LYNKCO_APP_SECRETS != '' }}
+        run: |
+          echo "ready=$READY" >> "$GITHUB_OUTPUT"
+          if [[ "$READY" != true ]]; then
+            echo '⏸️ 配置未齐，已跳过签到。请检查 LYNKCO_APP_SECRETS、LYNKCO_REFRESH_TOKEN 和 LYNKCO_DEVICE_ID。' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.config.outputs.ready == 'true' || github.event_name == 'workflow_dispatch'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: steps.config.outputs.ready == 'true' || github.event_name == 'workflow_dispatch'
+        with:
+          python-version: "3.11"
+      - name: 安装依赖并检查模块
+        if: steps.config.outputs.ready == 'true' || github.event_name == 'workflow_dispatch'
+        working-directory: LynkCoHelper
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python -c 'import lynkco_daily_tasks'
+
+      - name: 每日签到和可选通知
+        if: steps.config.outputs.ready == 'true'
+        working-directory: LynkCoHelper
+        env:
+          LYNKCO_REFRESH_TOKEN: ${{ secrets.LYNKCO_REFRESH_TOKEN }}
+          LYNKCO_DEVICE_ID: ${{ secrets.LYNKCO_DEVICE_ID }}
+          LYNKCO_APP_SECRETS: ${{ secrets.LYNKCO_APP_SECRETS }}
+          LYNKCO_BARK_KEY: ${{ secrets.LYNKCO_BARK_KEY }}
+          LYNKCO_BARK_ICON: ${{ secrets.LYNKCO_BARK_ICON }}
+          LYNKCO_FEISHU_WEBHOOK: ${{ secrets.LYNKCO_FEISHU_WEBHOOK }}
+          LYNKCO_DINGTALK_WEBHOOK: ${{ secrets.LYNKCO_DINGTALK_WEBHOOK }}
+          LYNKCO_WECOM_WEBHOOK: ${{ secrets.LYNKCO_WECOM_WEBHOOK }}
+          LYNKCO_TIMEOUT: ${{ vars.LYNKCO_TIMEOUT || '30' }}
+          LYNKCO_RETRIES: ${{ vars.LYNKCO_RETRIES || '2' }}
+        run: |
+          # 公开仓库只记录执行状态，不输出账号信息、积分、响应正文或异常详情。
+          if python - >/dev/null 2>&1 <<'PYTHON'
+          from lynkco_daily_tasks import run_and_notify
+          result = run_and_notify(do_share=False)
+          if not result["already_signed"] and not (result["sign_result"] or {}).get("success"):
+              raise SystemExit(1)
+          PYTHON
+          then
+            echo '✅ 今日已签到。' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '❌ 无法确认签到，请检查登录有效期、密钥配置及网络。' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

@@ -42,7 +42,7 @@ def run_daily_tasks(token: str, do_share: bool = True) -> dict:
      "growth_after", "tasks_after"}（已签到/do_share=False 时对应字段为 None）。
 
     do_share 默认 True，供需要在测试/脚本中跳过分享的调用方使用；
-    正式入口 run_and_notify() 始终以 do_share=True 调用。
+    云端签到传入 do_share=False，跳过分享。
     """
     result = {}
 
@@ -53,7 +53,10 @@ def run_daily_tasks(token: str, do_share: bool = True) -> dict:
     day_info = sign_client.get_sign_day_info()
     result["day_info"] = day_info
 
-    already_signed = (day_info.get("data") or {}).get("signStatus") == 1
+    status = (day_info.get("data") or {}).get("signStatus")
+    if not day_info.get("success") or status not in (0, 1, "0", "1"):
+        raise RuntimeError("未能确认今日签到状态，已停止")
+    already_signed = int(status) == 1
     result["already_signed"] = already_signed
 
     if already_signed:
@@ -84,21 +87,20 @@ def run_daily_tasks(token: str, do_share: bool = True) -> dict:
     return result
 
 
-def run_and_notify() -> dict:
+def run_and_notify(do_share: bool = True) -> dict:
     """
     完整入口：加载 token -> 执行每日任务(run_daily_tasks) -> 组装 Markdown
     -> 推送到已配置的通知渠道（Bark、飞书、钉钉、企业微信）。
 
-    每日任务固定包含"签到+分享"两项（分享接口每日有加分次数上限，重复
-    调用不会重复加分）。
+    默认执行签到和分享，可传入 do_share=False 关闭分享。
 
     返回值同 run_daily_tasks()，并额外附带 "notify_result" 字段（Bark
     推送接口的响应，或 {"skipped": True}）。
     """
     token = load_token()
 
-    print("=== 执行每日任务（签到+分享）===")
-    result = run_daily_tasks(token, do_share=True)
+    print("=== 执行每日任务 ===")
+    result = run_daily_tasks(token, do_share=do_share)
     print(json.dumps(mask_sensitive(result), ensure_ascii=False, indent=2))
 
     markdown_body = build_markdown_report(result)
