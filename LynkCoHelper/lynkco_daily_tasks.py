@@ -34,7 +34,8 @@ def get_my_energy(client: LynkCoSignClient) -> dict:
     return resp.json()
 
 
-def run_daily_tasks(token: str, do_share: bool = True) -> dict:
+def run_daily_tasks(token: str, do_share: bool = True,
+                    skip_share_if_already_signed: bool = False) -> dict:
     """
     编排执行一次完整的"签到 + 分享"流程，返回汇总结果字典：
     {"energy_before", "day_info", "already_signed", "sign_result", "continue_info",
@@ -68,7 +69,8 @@ def run_daily_tasks(token: str, do_share: bool = True) -> dict:
     result["growth_before"] = sign_client.get_growth()
     result["tasks_before"] = sign_client.get_task_list()
 
-    if do_share:
+    should_share = do_share and not (already_signed and skip_share_if_already_signed)
+    if should_share:
         share_client = LynkCoShareClient(token)
         try:
             result["share_result"] = share_client.do_share()
@@ -78,7 +80,7 @@ def run_daily_tasks(token: str, do_share: bool = True) -> dict:
         result["share_result"] = None
 
     # 积分变化有异步延迟，等待片刻再查询，避免看到"没有变化"的假象。
-    if not already_signed or (do_share and (result.get("share_result") or {}).get("ok")):
+    if not already_signed or (should_share and (result.get("share_result") or {}).get("ok")):
         time.sleep(ENERGY_REFRESH_DELAY_SECONDS)
     result["energy_after"] = get_my_energy(sign_client)
     result["growth_after"] = sign_client.get_growth()
@@ -120,12 +122,15 @@ def _send_failure_alert(err: Exception) -> None:
         print(f"[警告] 失败告警推送失败: {notify_err}")
 
 
-def run_and_notify(do_share: bool = True) -> dict:
+def run_and_notify(do_share: bool = True,
+                   skip_if_already_signed: bool = False) -> dict:
     """
     完整入口：加载 token -> 执行每日任务(run_daily_tasks) -> 组装 Markdown
     -> 推送到已配置的通知渠道（Bark、飞书、钉钉、企业微信）。
 
     默认执行签到和分享，可传入 do_share=False 关闭分享。
+    当 skip_if_already_signed=True 且今日已签到时，跳过重复分享与重复推送
+    （用于双时间点兜底定时任务，避免同一天重复打扰）。
     若 token 续期或任务执行抛异常，会尝试发送失败告警后再向上抛出。
 
     返回值同 run_daily_tasks()，并额外附带 "notify_result" 字段（Bark
@@ -135,12 +140,21 @@ def run_and_notify(do_share: bool = True) -> dict:
         token = load_token()
 
         print("=== 执行每日任务 ===")
-        result = run_daily_tasks(token, do_share=do_share)
+        result = run_daily_tasks(
+            token,
+            do_share=do_share,
+            skip_share_if_already_signed=skip_if_already_signed,
+        )
     except Exception as e:
         _send_failure_alert(e)
         raise
 
     print(json.dumps(mask_sensitive(result), ensure_ascii=False, indent=2))
+
+    if skip_if_already_signed and result.get("already_signed"):
+        print("[信息] 今日已签到，兜底定时跳过重复推送。")
+        result["notify_result"] = {"skipped": True, "reason": "already_signed"}
+        return result
 
     markdown_body = build_markdown_report(result)
     print("\n=== 推送内容预览 ===")
